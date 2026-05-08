@@ -86,25 +86,36 @@ BOOKS = [
     },
 ]
 
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "en-US,en;q=0.9,pt;q=0.8",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Encoding": "gzip, deflate, br",
-    "Cache-Control": "no-cache",
-}
+USER_AGENTS = [
+    ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+    ("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) "
+     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"),
+    ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"),
+]
+
+def make_headers():
+    return {
+        "User-Agent": random.choice(USER_AGENTS),
+        "Accept-Language": "en-US,en;q=0.9,pt;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Encoding": "gzip, deflate, br",
+        "Cache-Control": "no-cache",
+        "DNT": "1",
+        "Upgrade-Insecure-Requests": "1",
+    }
 
 # ── Scraping ──────────────────────────────────────────────────────────────────
 
-def fetch_page(domain: str, asin: str):
+def fetch_page(domain: str, asin: str, session: requests.Session):
     url = f"https://www.{domain}/dp/{asin}"
     try:
-        r = requests.get(url, headers=HEADERS, timeout=20)
+        r = session.get(url, headers=make_headers(), timeout=20)
         r.raise_for_status()
+        if "captcha" in r.text.lower() or "robot" in r.text.lower():
+            print(f"  [warn] {asin}: CAPTCHA detected", file=sys.stderr)
+            return None
         return r.text
     except Exception as e:
         print(f"  [warn] {asin} on {domain}: {e}", file=sys.stderr)
@@ -177,20 +188,28 @@ def extract_reviews(soup: BeautifulSoup) -> tuple[str, str]:
 
 def get_all_data() -> list[dict]:
     results = []
+    session = requests.Session()
+    # Warm up the session with a non-book page first
+    try:
+        session.get("https://www.amazon.com", headers=make_headers(), timeout=10)
+        time.sleep(random.uniform(3.0, 5.0))
+    except Exception:
+        pass
+
     for book in BOOKS:
         book_result = {"title": book["title"], "domain": book["domain"], "formats": {}}
         for fmt, asin in book["formats"].items():
             if asin is None:
                 book_result["formats"][fmt] = None
                 continue
-            time.sleep(random.uniform(3.0, 6.0))  # polite delay
+            time.sleep(random.uniform(8.0, 14.0))  # longer delay to avoid rate-limits
             url = f"https://www.{book['domain']}/dp/{asin}"
             print(f"  Fetching {book['title'][:40]}… [{fmt}]")
-            html = fetch_page(book["domain"], asin)
+            html = fetch_page(book["domain"], asin, session)
             if html:
                 soup = BeautifulSoup(html, "html.parser")
-                rank           = extract_rank(soup)
-                rating, count  = extract_reviews(soup)
+                rank          = extract_rank(soup)
+                rating, count = extract_reviews(soup)
             else:
                 rank, rating, count = "error", "error", "error"
             book_result["formats"][fmt] = {
@@ -242,14 +261,23 @@ def build_html(data: list[dict], date_str: str) -> str:
             </tr>"""
             first = False
 
-    return f"""<!DOCTYPE html>
+    body = f"""<!DOCTYPE html>
 <html><body style="font-family:system-ui,sans-serif;background:#f9fafb;padding:24px;color:#111827;margin:0;">
   <div style="max-width:700px;margin:auto;background:white;border-radius:12px;
               overflow:hidden;box-shadow:0 1px 6px rgba(0,0,0,0.1);">
     <div style="background:#1e3a5f;padding:20px 24px;">
       <h2 style="margin:0;color:white;font-size:18px;">📚 Daily Book Tracker</h2>
       <p style="margin:6px 0 0;color:#93c5fd;font-size:13px;">{date_str}</p>
-    </div>
+    </div>"""
+
+    if not rows:
+        body += """
+    <p style="padding:24px;color:#b45309;font-size:14px;margin:0;background:#fffbeb;border-left:4px solid #f59e0b;">
+      ⚠️ Amazon returned CAPTCHAs for all requests today — likely a temporary rate-limit.
+      No data to show. The script will retry automatically tomorrow.
+    </p>"""
+    else:
+        body += f"""
     <table style="width:100%;border-collapse:collapse;font-size:14px;">
       <thead>
         <tr style="background:#f3f4f6;text-align:left;">
@@ -264,10 +292,10 @@ def build_html(data: list[dict], date_str: str) -> str:
     </table>
     <p style="padding:16px 24px;color:#9ca3af;font-size:12px;margin:0;border-top:1px solid #f3f4f6;">
       BSR = Amazon Best Sellers Rank (lower is better). Rank cells link to the product page.
-      N/A means Amazon returned a CAPTCHA or rate-limit — the next day's run will retry.
-    </p>
-  </div>
-</body></html>"""
+    </p>"""
+
+    body += "\n  </div>\n</body></html>"
+    return body
 
 
 # ── Email sending ─────────────────────────────────────────────────────────────
